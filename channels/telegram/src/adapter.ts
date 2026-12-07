@@ -10,10 +10,9 @@
  *   - Typing indicators
  */
 
-import { readFile, stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
-import { Api, InputFile } from "grammy";
+import { readFile } from "node:fs/promises";
+import { basename, isAbsolute } from "node:path";
+import { InputFile } from "grammy";
 import type { Bot } from "grammy";
 import type { InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto } from "grammy/types";
 import type {
@@ -38,7 +37,6 @@ import type {
   AckInteractionParams,
   RegisterCommandsOptions,
 } from "@kirie/core";
-import { createModuleLogger } from "@kirie/core";
 import { createBot, type TelegramBotConfig } from "./bot.js";
 import { validateBotToken } from "./auth.js";
 import {
@@ -49,21 +47,6 @@ import {
   createWebhookHandler,
   type WebhookConfig,
 } from "./webhook.js";
-import {
-  DEFAULT_LOCAL_SERVER_TMP_DIR,
-  LocalServerRestarter,
-  LocalServerWatchdog,
-  TelegramUploadTimeoutError,
-  UPLOAD_TIMEOUT_MAX_MS,
-  isLocalApiRoot,
-  kickstartLocalServer,
-  uploadTimeoutMs,
-  type InFlightUpload,
-} from "./local-server.js";
-
-const log = createModuleLogger("telegram-adapter");
-
-type GrammySignal = Parameters<Api["sendDocument"]>[3];
 
 const MAX_TEXT_LENGTH = 4000;
 /** Telegram's limit on callback_data. */
@@ -85,21 +68,6 @@ export interface TelegramAdapterConfig {
    * this machine and files are read from disk. Unset = api.telegram.org.
    */
   apiRoot?: string;
-  /**
-   * Self-healing for a local apiRoot (127.0.0.1/localhost): an upload that passes its deadline
-   * restarts the server once and is retried, and a watchdog restarts it when an upload is stuck
-   * in its temp dir. Fields are test seams; the defaults suit the launchd setup.
-   */
-  localServer?: {
-    /** Default: launchctl kickstart -k gui/<uid>/com.codingjet.telegram-bot-api */
-    restart?: () => Promise<void>;
-    /** The server's --temp-dir. Default ~/.kirie/telegram-bot-api/tmp */
-    tmpDir?: string;
-    /** Run the periodic stuck-upload watchdog. Default true. */
-    watchdog?: boolean;
-    /** How long to wait for the server to answer getMe after a restart. Default 30 s. */
-    readyTimeoutMs?: number;
-  };
 }
 
 /**
@@ -150,17 +118,9 @@ export class TelegramAdapter implements ChannelAdapter {
   private webhookHandler:
     | ((body: unknown, secretHeader: string | null | undefined) => Promise<boolean>)
     | null = null;
-  /** Client for uploads: grammY's default 500 s client timeout would cut off large files. */
-  private uploadApi: Api | null = null;
-  private readonly inFlightUploads = new Set<InFlightUpload>();
-  private readonly restarter: LocalServerRestarter | null;
-  private watchdog: LocalServerWatchdog | null = null;
 
   constructor(config: TelegramAdapterConfig) {
     this.config = config;
-    this.restarter = isLocalApiRoot(config.apiRoot)
-      ? new LocalServerRestarter(config.localServer?.restart ?? (() => kickstartLocalServer()), log)
-      : null;
   }
 
   async start(signal: AbortSignal): Promise<void> {
@@ -181,19 +141,6 @@ export class TelegramAdapter implements ChannelAdapter {
       };
 
       this.bot = createBot(botConfig, this.listeners, this.interactionListeners);
-      this.uploadApi = new Api(this.config.token, {
-        ...(this.config.apiRoot ? { apiRoot: this.config.apiRoot } : {}),
-        timeoutSeconds: Math.ceil(UPLOAD_TIMEOUT_MAX_MS / 1000) + 60,
-      });
-      if (this.restarter && this.config.localServer?.watchdog !== false) {
-        this.watchdog = new LocalServerWatchdog({
-          tmpDir: this.config.localServer?.tmpDir ?? DEFAULT_LOCAL_SERVER_TMP_DIR,
-          restarter: this.restarter,
-          inFlight: () => this.inFlightUploads,
-          log,
-        });
-        this.watchdog.start();
-      }
 
       if (this.config.webhook) {
         // Webhook mode
@@ -237,8 +184,6 @@ export class TelegramAdapter implements ChannelAdapter {
 
   async stop(): Promise<void> {
     if (this.state === "disconnected") return;
-    this.watchdog?.stop();
-    this.watchdog = null;
 
     try {
       if (this.bot) {
@@ -251,7 +196,6 @@ export class TelegramAdapter implements ChannelAdapter {
       }
     } finally {
       this.bot = null;
-      this.uploadApi = null;
       this.state = "disconnected";
       this.connectedAt = undefined;
     }
@@ -496,34 +440,8 @@ export class TelegramAdapter implements ChannelAdapter {
     );
   }
 
-  /**
-   * Send one media item. Each upload has a deadline of 120 s plus 2 s per MB (capped at 75 min).
-   * With a local Bot API server, an upload that passes it restarts the server (at most once per
-   * 10 min) and is retried once.
-   */
   async sendMedia(params: SendMediaParams): Promise<SentMessage> {
     this.ensureConnected();
-    const startedAt = Date.now();
-    try {
-      return await this.sendMediaOnce(params);
-    } catch (err) {
-      if (!(err instanceof TelegramUploadTimeoutError) || !this.restarter) throw err;
-      log.warn({ uploadErr: err, chatId: params.ctx.chatId, type: params.media.type }, "upload to the local Bot API server timed out");
-      const restarted = await this.restarter.restart(err.message, startedAt);
-      if (!restarted) throw err;
-      if (!(await this.waitForLocalServer())) {
-        log.warn({}, "local Bot API server did not answer getMe after the restart; not retrying the upload");
-        throw err;
-      }
-      this.ensureConnected();
-      log.info({ chatId: params.ctx.chatId, type: params.media.type }, "retrying the upload once after the local Bot API server restart");
-      const sent = await this.sendMediaOnce(params);
-      log.info({ chatId: params.ctx.chatId, messageId: sent.id }, "upload succeeded after the local Bot API server restart");
-      return sent;
-    }
-  }
-
-  private async sendMediaOnce(params: SendMediaParams): Promise<SentMessage> {
     const { ctx, media } = params;
     const commonOpts = {
       caption: media.caption,
@@ -538,78 +456,44 @@ export class TelegramAdapter implements ChannelAdapter {
     // Wrap local file paths in InputFile so Grammy uploads them.
     // HTTP URLs and Telegram file_ids are passed as-is.
     const source = resolveMediaSource(media.url);
-    const bytes = typeof source === "string" ? 0 : await localFileSize(media.url);
-    const api = (typeof source === "string" ? null : this.uploadApi) ?? this.bot!.api;
-    const timeoutMs = uploadTimeoutMs(bytes);
-    const method = mediaMethod(media.type);
-
-    const controller = new AbortController();
-    const upload: InFlightUpload = { startedAt: Date.now(), deadlineAt: Date.now() + timeoutMs };
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    this.inFlightUploads.add(upload);
-    // grammY types its signal parameter with the abort-controller polyfill; Node's is compatible.
-    const signal = controller.signal as unknown as GrammySignal;
 
     let sent;
-    try {
-      switch (media.type) {
-        case "photo":
-          sent = await api.sendPhoto(ctx.chatId, source, commonOpts, signal);
-          break;
-        case "video":
-          sent = await api.sendVideo(ctx.chatId, source, commonOpts, signal);
-          break;
-        case "audio":
-          sent = await api.sendAudio(ctx.chatId, source, commonOpts, signal);
-          break;
-        case "voice":
-          sent = await api.sendVoice(ctx.chatId, source, commonOpts, signal);
-          break;
-        case "animation":
-          sent = await api.sendAnimation(ctx.chatId, source, commonOpts, signal);
-          break;
-        case "sticker":
-          sent = await api.sendSticker(ctx.chatId, source, {
-            ...(ctx.replyToId
-              ? { reply_parameters: { message_id: Number(ctx.replyToId) } }
-              : {}),
-            ...(ctx.threadId
-              ? { message_thread_id: Number(ctx.threadId) }
-              : {}),
-          }, signal);
-          break;
-        case "document":
-        default:
-          sent = await api.sendDocument(ctx.chatId, source, commonOpts, signal);
-          break;
-      }
-    } catch (err) {
-      if (controller.signal.aborted) throw new TelegramUploadTimeoutError(method, timeoutMs, bytes);
-      throw err;
-    } finally {
-      clearTimeout(timer);
-      this.inFlightUploads.delete(upload);
+    switch (media.type) {
+      case "photo":
+        sent = await this.bot!.api.sendPhoto(ctx.chatId, source, commonOpts);
+        break;
+      case "video":
+        sent = await this.bot!.api.sendVideo(ctx.chatId, source, commonOpts);
+        break;
+      case "audio":
+        sent = await this.bot!.api.sendAudio(ctx.chatId, source, commonOpts);
+        break;
+      case "voice":
+        sent = await this.bot!.api.sendVoice(ctx.chatId, source, commonOpts);
+        break;
+      case "animation":
+        sent = await this.bot!.api.sendAnimation(ctx.chatId, source, commonOpts);
+        break;
+      case "sticker":
+        sent = await this.bot!.api.sendSticker(ctx.chatId, source, {
+          ...(ctx.replyToId
+            ? { reply_parameters: { message_id: Number(ctx.replyToId) } }
+            : {}),
+          ...(ctx.threadId
+            ? { message_thread_id: Number(ctx.threadId) }
+            : {}),
+        });
+        break;
+      case "document":
+      default:
+        sent = await this.bot!.api.sendDocument(ctx.chatId, source, commonOpts);
+        break;
     }
 
     return {
       id: String(sent.message_id),
       timestamp: sent.date * 1000,
     };
-  }
-
-  /** After a restart, poll getMe until the local server answers (default up to 30 s). */
-  private async waitForLocalServer(): Promise<boolean> {
-    const deadline = Date.now() + (this.config.localServer?.readyTimeoutMs ?? 30_000);
-    while (this.bot) {
-      try {
-        await this.bot.api.getMe(AbortSignal.timeout(3_000) as unknown as GrammySignal);
-        return true;
-      } catch {
-        if (Date.now() >= deadline) return false;
-        await new Promise((r) => setTimeout(r, 1_000));
-      }
-    }
-    return false;
   }
 
   async sendReaction(params: SendReactionParams): Promise<void> {
@@ -832,32 +716,8 @@ function chunkText(text: string, maxLength: number): string[] {
  * HTTP URLs and Telegram file_ids are passed as-is.
  */
 function resolveMediaSource(url: string): string | InputFile {
-  if (url.startsWith("~/")) return new InputFile(join(homedir(), url.slice(2)));
   if (url.startsWith("/") || url.startsWith("~")) {
     return new InputFile(url);
   }
   return url;
-}
-
-/** Size of a local media file, or 0 if it cannot be read (the send then reports the real error). */
-async function localFileSize(url: string): Promise<number> {
-  const path = url.startsWith("~/") ? join(homedir(), url.slice(2)) : url;
-  try {
-    return (await stat(path)).size;
-  } catch {
-    return 0;
-  }
-}
-
-/** Bot API method used for a media type (for error messages). */
-function mediaMethod(type: UnifiedMedia["type"]): string {
-  switch (type) {
-    case "photo": return "sendPhoto";
-    case "video": return "sendVideo";
-    case "audio": return "sendAudio";
-    case "voice": return "sendVoice";
-    case "animation": return "sendAnimation";
-    case "sticker": return "sendSticker";
-    default: return "sendDocument";
-  }
 }

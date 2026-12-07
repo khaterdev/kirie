@@ -949,9 +949,7 @@ export class MessagePipeline {
         // Parse media tokens from agent output
         const parsed = splitMediaFromOutput(result.response);
 
-        // Send extracted media if adapter supports it. A file that could not be sent (and is
-        // not queued for a retry) is named in the reply, so the owner is not left waiting for it.
-        const mediaFailures: string[] = [];
+        // Send extracted media if adapter supports it
         if (parsed.mediaUrls && parsed.mediaUrls.length > 0 && sourceAdapter.sendMedia) {
           for (const url of parsed.mediaUrls) {
             try {
@@ -965,24 +963,22 @@ export class MessagePipeline {
               const mediaFallbackText = `[media: ${url}]`;
               if (!this.queueForRetry(channel, message.chatId, mediaFallbackText, mediaErr, message.threadId)) {
                 log.warn({ mediaErr, url }, "failed to send media from agent output (non-fatal)");
-                mediaFailures.push(mediaFailureNote(url, mediaErr));
               }
             }
           }
         }
 
-        // Send cleaned text (if any remains after media extraction), plus any media failure notes
-        const replyText = [parsed.text?.trim() ? parsed.text : "", ...mediaFailures].filter(Boolean).join("\n\n");
-        if (replyText.trim()) {
+        // Send cleaned text (if any remains after media extraction)
+        if (parsed.text && parsed.text.trim()) {
           try {
-            const sentReceipts = await sourceAdapter.sendText({ ctx, text: replyText });
+            const sentReceipts = await sourceAdapter.sendText({ ctx, text: parsed.text });
             // Track sent message IDs so reactions to bot messages can be identified
             for (const receipt of sentReceipts) {
-              this.trackSentMessage(message.chatId, receipt.id, replyText);
+              this.trackSentMessage(message.chatId, receipt.id, parsed.text);
             }
           } catch (sendErr) {
             // On transient network errors, queue for retry instead of losing the response
-            if (!this.queueForRetry(channel, message.chatId, replyText, sendErr, message.threadId)) {
+            if (!this.queueForRetry(channel, message.chatId, parsed.text, sendErr, message.threadId)) {
               throw sendErr; // Non-transient error — let the outer catch handle it
             }
           }
@@ -1234,7 +1230,6 @@ export class MessagePipeline {
     const ctx = { chatId: parts.chatId };
     const parsed = splitMediaFromOutput(result.response);
 
-    const mediaFailures: string[] = [];
     if (parsed.mediaUrls && parsed.mediaUrls.length > 0 && adapter.sendMedia) {
       for (const url of parsed.mediaUrls) {
         try {
@@ -1243,22 +1238,20 @@ export class MessagePipeline {
         } catch (mediaErr) {
           if (!this.queueForRetry(parts.channel, parts.chatId, `[media: ${url}]`, mediaErr)) {
             log.warn({ mediaErr, url }, "failed to send media from unsolicited result (non-fatal)");
-            mediaFailures.push(mediaFailureNote(url, mediaErr));
           }
         }
       }
     }
 
-    const replyText = [parsed.text?.trim() ? parsed.text : "", ...mediaFailures].filter(Boolean).join("\n\n");
-    if (replyText.trim()) {
+    if (parsed.text && parsed.text.trim()) {
       try {
-        const receipts = await adapter.sendText({ ctx, text: replyText });
+        const receipts = await adapter.sendText({ ctx, text: parsed.text });
         for (const receipt of receipts) {
-          this.trackSentMessage(parts.chatId, receipt.id, replyText);
+          this.trackSentMessage(parts.chatId, receipt.id, parsed.text);
         }
         log.info({ sessionKey, channel: parts.channel }, "delivered unsolicited session result");
       } catch (err) {
-        if (!this.queueForRetry(parts.channel, parts.chatId, replyText, err)) {
+        if (!this.queueForRetry(parts.channel, parts.chatId, parsed.text, err)) {
           log.error({ sessionKey, err }, "failed to deliver unsolicited session result");
         }
       }
@@ -1572,18 +1565,6 @@ function identityToSender(identity: ResolvedIdentity, displayName: string): Send
 /**
  * Guess media type from a URL based on file extension.
  */
-/**
- * The line added to a reply when a MEDIA: file could not be sent: the file's name (not its full
- * path) and the error's first line, e.g.
- * "⚠️ Couldn't send Hangar.apk: Request to 'sendDocument' timed out after 500 seconds".
- */
-export function mediaFailureNote(url: string, err: unknown): string {
-  const name = url.replace(/[?#].*$/, "").split(/[\\/]/).filter(Boolean).pop() || url;
-  const raw = err instanceof Error ? err.message : String(err);
-  const reason = (raw.split("\n")[0] ?? "").trim().slice(0, 200) || "unknown error";
-  return `⚠️ Couldn't send ${name}: ${reason}`;
-}
-
 function guessMediaType(url: string): MediaType {
   const lower = url.toLowerCase().split("?")[0] ?? "";
   if (/\.(jpe?g|png|gif|webp|bmp|svg)$/.test(lower)) return "photo";
