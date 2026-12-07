@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // One shared fake grammY Bot: records constructor args and exposes a mockable api.
-const { BotMock, getFile, getMe, api, botStart, botOn } = vi.hoisted(() => {
+const { BotMock, ApiMock, uploadApi, getFile, getMe, api, botStart, botOn } = vi.hoisted(() => {
   const getFile = vi.fn();
   const getMe = vi.fn(async () => ({ id: 42, username: "kirie_bot", first_name: "Kirie" }));
   let nextId = 500;
@@ -25,9 +25,15 @@ const { BotMock, getFile, getMe, api, botStart, botOn } = vi.hoisted(() => {
     catch: vi.fn(),
     api: { getFile, getMe, ...api },
   }));
-  return { BotMock, getFile, getMe, api, botStart, botOn };
+  // The separate upload client (grammY Api with a long client timeout).
+  const uploadApi = {
+    sendDocument: vi.fn(async (..._args: unknown[]) => ({ message_id: 900, date: 1700000000 })),
+    sendPhoto: vi.fn(async (..._args: unknown[]) => ({ message_id: 901, date: 1700000000 })),
+  };
+  const ApiMock = vi.fn().mockImplementation(() => uploadApi);
+  return { BotMock, ApiMock, uploadApi, getFile, getMe, api, botStart, botOn };
 });
-vi.mock("grammy", () => ({ Bot: BotMock, InputFile: vi.fn() }));
+vi.mock("grammy", () => ({ Bot: BotMock, Api: ApiMock, InputFile: vi.fn() }));
 
 import { TelegramAdapter, resolveTelegramFileSource, DEFAULT_TELEGRAM_API_ROOT, toInlineKeyboard } from "./adapter.js";
 
@@ -334,5 +340,122 @@ describe("TelegramAdapter", () => {
       await adapter.deleteMessage({ ctx, messageId: "88" });
       expect(api.deleteMessage).toHaveBeenCalledWith("1001", 88);
     });
+  });
+});
+
+describe("TelegramAdapter sendMedia upload deadline and local server self-healing", () => {
+  const LOCAL = "http://127.0.0.1:8081";
+  let tmp: string;
+  let file: string;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    tmp = mkdtempSync(join(tmpdir(), "kirie-tg-upload-"));
+    file = join(tmp, "Hangar.apk");
+    writeFileSync(file, "apk-bytes");
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  async function started(config: ConstructorParameters<typeof TelegramAdapter>[0]) {
+    const adapter = new TelegramAdapter({ ...config, localServer: { watchdog: false, ...config.localServer } });
+    await adapter.start(new AbortController().signal);
+    return adapter;
+  }
+
+  /** sendDocument that never answers until its AbortSignal fires (the stuck server). */
+  function hangUntilAborted(..._args: unknown[]) {
+    const signal = _args[3] as AbortSignal;
+    return new Promise<never>((_r, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("Network request for 'sendDocument' failed!")));
+    });
+  }
+
+  const doc = () => ({ ctx: { chatId: "6261124645" }, media: { type: "document" as const, url: file } });
+
+  it("uploads local files through a client whose timeout exceeds grammY's 500 s default, with a signal", async () => {
+    const adapter = await started({ token: TOKEN, apiRoot: LOCAL });
+    expect(ApiMock).toHaveBeenCalledWith(TOKEN, expect.objectContaining({ apiRoot: LOCAL }));
+    const opts = ApiMock.mock.calls[0]![1] as { timeoutSeconds: number };
+    expect(opts.timeoutSeconds).toBeGreaterThan(75 * 60);
+
+    const sent = await adapter.sendMedia(doc());
+    expect(sent.id).toBe("900");
+    expect(uploadApi.sendDocument.mock.calls[0]![3]).toBeInstanceOf(AbortSignal);
+  });
+
+  it("fails a stuck upload after 120 s + 2 s/MB with a clear error, without a restart on the cloud API", async () => {
+    const restart = vi.fn(async () => {});
+    const adapter = await started({ token: TOKEN, localServer: { restart } });
+    uploadApi.sendDocument.mockImplementationOnce(hangUntilAborted);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    const p = adapter.sendMedia(doc());
+    const settled = expect(p).rejects.toThrow("Upload to Telegram timed out after 122 s (sendDocument, 1 KB)");
+    await vi.waitFor(() => expect(uploadApi.sendDocument).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(122_000);
+    await settled;
+    expect(restart).not.toHaveBeenCalled();
+  });
+
+  it("restarts the local server once and retries the upload when it times out", async () => {
+    const restart = vi.fn(async () => {});
+    const adapter = await started({ token: TOKEN, apiRoot: LOCAL, localServer: { restart } });
+    uploadApi.sendDocument.mockImplementationOnce(hangUntilAborted);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    const p = adapter.sendMedia(doc());
+    await vi.waitFor(() => expect(uploadApi.sendDocument).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(122_000);
+    const sent = await p;
+
+    expect(restart).toHaveBeenCalledTimes(1);
+    expect(getMe).toHaveBeenCalled();
+    expect(uploadApi.sendDocument).toHaveBeenCalledTimes(2);
+    expect(sent.id).toBe("900");
+  });
+
+  it("does not restart again within 10 minutes; the next stuck upload fails with the timeout", async () => {
+    const restart = vi.fn(async () => {});
+    const adapter = await started({ token: TOKEN, apiRoot: LOCAL, localServer: { restart } });
+    uploadApi.sendDocument.mockImplementation(hangUntilAborted);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+
+    const first = adapter.sendMedia(doc());
+    const firstSettled = expect(first).rejects.toThrow("timed out");
+    await vi.waitFor(() => expect(uploadApi.sendDocument).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(122_000); // first try times out, restart, retry
+    await vi.waitFor(() => expect(uploadApi.sendDocument).toHaveBeenCalledTimes(2));
+    await vi.advanceTimersByTimeAsync(122_000); // the retry times out too
+    await firstSettled;
+    expect(restart).toHaveBeenCalledTimes(1);
+
+    const second = adapter.sendMedia(doc());
+    const secondSettled = expect(second).rejects.toThrow("timed out");
+    await vi.waitFor(() => expect(uploadApi.sendDocument).toHaveBeenCalledTimes(3));
+    await vi.advanceTimersByTimeAsync(122_000);
+    await secondSettled;
+    expect(restart).toHaveBeenCalledTimes(1);
+    expect(uploadApi.sendDocument).toHaveBeenCalledTimes(3);
+  });
+
+  it("rethrows other upload errors without a restart", async () => {
+    const restart = vi.fn(async () => {});
+    const adapter = await started({ token: TOKEN, apiRoot: LOCAL, localServer: { restart } });
+    uploadApi.sendDocument.mockRejectedValueOnce(new Error("Call to 'sendDocument' failed! (400: Bad Request: file is too big)"));
+    await expect(adapter.sendMedia(doc())).rejects.toThrow("file is too big");
+    expect(restart).not.toHaveBeenCalled();
+  });
+
+  it("sends URLs and file_ids through the bot client, not the upload client", async () => {
+    const adapter = await started({ token: TOKEN, apiRoot: LOCAL });
+    const botApi = BotMock.mock.results.at(-1)!.value.api as Record<string, ReturnType<typeof vi.fn>>;
+    botApi.sendDocument = vi.fn(async () => ({ message_id: 77, date: 1700000000 }));
+    const sent = await adapter.sendMedia({ ctx: { chatId: "1" }, media: { type: "document", url: "https://example.com/a.pdf" } });
+    expect(sent.id).toBe("77");
+    expect(uploadApi.sendDocument).not.toHaveBeenCalled();
   });
 });
