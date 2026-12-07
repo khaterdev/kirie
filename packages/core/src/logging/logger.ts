@@ -101,11 +101,49 @@ export function createScrubbingDestination(inner: LogLineDestination): LogLineDe
   };
 }
 
+/** Enumerable error fields left out of a log line (grammY's `payload` can hold a whole message text). */
+const OMITTED_ERROR_FIELDS = new Set(["payload"]);
+
+/**
+ * A JSON-safe form of an Error. `message` and `stack` are not enumerable, so an Error logged
+ * under any key but `err` (`{ mediaErr }`, `{ sendErr }`) used to print as `{}`. Enumerable
+ * fields (grammY's `description`, `error_code`, `method`; Node's `code`) are kept, and a wrapped
+ * error (`cause`, grammY HttpError's `error`) is serialized the same way, a few levels deep.
+ */
+export function serializeError(value: unknown, depth = 0): unknown {
+  if (!(value instanceof Error)) return value;
+  const out: Record<string, unknown> = { type: value.name, message: value.message };
+  if (depth > 3) return out;
+  out.stack = value.stack;
+  for (const [key, field] of Object.entries(value)) {
+    if (OMITTED_ERROR_FIELDS.has(key)) continue;
+    out[key] = field instanceof Error ? serializeError(field, depth + 1) : field;
+  }
+  if (value.cause !== undefined) out.cause = serializeError(value.cause, depth + 1);
+  return out;
+}
+
+/** pino `formatters.log`: serialize every top-level Error field, whatever its key. */
+export function serializeErrorFields(obj: Record<string, unknown>): Record<string, unknown> {
+  let copy: Record<string, unknown> | undefined;
+  for (const [key, value] of Object.entries(obj)) {
+    if (value instanceof Error) {
+      copy ??= { ...obj };
+      copy[key] = serializeError(value);
+    }
+  }
+  return copy ?? obj;
+}
+
 /**
  * The one way core modules create a logger. Same output as `pino({ name })` (JSON on stdout,
- * level "info"), with every line scrubbed for secrets.
+ * level "info"), with every line scrubbed for secrets and Error fields under any key logged
+ * with their message and stack.
  */
 export function createModuleLogger(name: string, opts?: ModuleLoggerOptions): pino.Logger {
   const destination = createScrubbingDestination(opts?.destination ?? stdoutDestination());
-  return pino({ name, level: opts?.level ?? "info" }, destination as pino.DestinationStream);
+  return pino(
+    { name, level: opts?.level ?? "info", formatters: { log: serializeErrorFields } },
+    destination as pino.DestinationStream,
+  );
 }

@@ -564,6 +564,59 @@ describe("MessagePipeline retry integration", () => {
     expect(mockHeartbeat.addFailedDelivery).not.toHaveBeenCalled();
   });
 
+  it("names a media file that could not be sent in the text reply", async () => {
+    (mockEngine.execute as ReturnType<typeof vi.fn>).mockResolvedValue({
+      response: "Here is the build\nMEDIA: /Users/me/Desktop/Hangar-0.1.0-60454c3.apk",
+      sessionId: "sdk-sess-1",
+      costUsd: 0.01,
+      numTurns: 1,
+      isError: false,
+    });
+    const sendMediaMock = vi.fn();
+    // grammY's client timeout: a plain Error, not a transient network error.
+    sendMediaMock.mockRejectedValueOnce(new Error("Request to 'sendDocument' timed out after 500 seconds"));
+    (mockAdapter as any).sendMedia = sendMediaMock;
+    (mockAdapter as any).capabilities.sendMedia = true;
+
+    pipeline.start();
+    mockAdapter.messageListeners[0]!(makeMessage());
+
+    await vi.waitFor(() => {
+      expect(mockAdapter.sendText).toHaveBeenCalled();
+    }, { timeout: 3000 });
+
+    expect(sendMediaMock).toHaveBeenCalledWith(expect.objectContaining({
+      media: { type: "document", url: "/Users/me/Desktop/Hangar-0.1.0-60454c3.apk" },
+    }));
+    const sent = (mockAdapter.sendText as ReturnType<typeof vi.fn>).mock.calls[0]![0].text as string;
+    expect(sent).toContain("Here is the build");
+    expect(sent).toContain("Couldn't send Hangar-0.1.0-60454c3.apk: Request to 'sendDocument' timed out after 500 seconds");
+    expect(sent).not.toContain("/Users/me/Desktop");
+    expect(mockHeartbeat.addFailedDelivery).not.toHaveBeenCalled();
+  });
+
+  it("sends the media failure note alone when the reply had no other text", async () => {
+    (mockEngine.execute as ReturnType<typeof vi.fn>).mockResolvedValue({
+      response: "MEDIA: /tmp/out/report.pdf",
+      sessionId: "sdk-sess-1",
+      costUsd: 0.01,
+      numTurns: 1,
+      isError: false,
+    });
+    const sendMediaMock = vi.fn().mockRejectedValueOnce(new Error("ENOENT: no such file or directory"));
+    (mockAdapter as any).sendMedia = sendMediaMock;
+    (mockAdapter as any).capabilities.sendMedia = true;
+
+    pipeline.start();
+    mockAdapter.messageListeners[0]!(makeMessage());
+
+    await vi.waitFor(() => {
+      expect(mockAdapter.sendText).toHaveBeenCalled();
+    }, { timeout: 3000 });
+    const sent = (mockAdapter.sendText as ReturnType<typeof vi.fn>).mock.calls[0]![0].text as string;
+    expect(sent).toBe("⚠️ Couldn't send report.pdf: ENOENT: no such file or directory");
+  });
+
   it("queues error response for retry when both reply and fallback fail with network error", async () => {
     const netErr = new Error("connect ETIMEDOUT");
     (netErr as NodeJS.ErrnoException).code = "ETIMEDOUT";
